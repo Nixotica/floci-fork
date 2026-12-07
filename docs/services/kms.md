@@ -24,6 +24,8 @@
 | `ReEncrypt` | Re-encrypt under a different key |
 | `GenerateDataKey` | Generate a data key (plaintext + encrypted) |
 | `GenerateDataKeyWithoutPlaintext` | Generate only the encrypted data key |
+| `GenerateDataKeyPair` | Generate an asymmetric data key pair (plaintext + encrypted private key, public key) |
+| `GenerateDataKeyPairWithoutPlaintext` | Generate an asymmetric data key pair (encrypted private key, public key) |
 | `Sign` | Sign a message with an asymmetric key |
 | `Verify` | Verify a signature |
 | `GenerateMac` | Generate a MAC with an HMAC key |
@@ -47,6 +49,7 @@
 | `EnableKey` | Enable a key |
 | `DisableKey` | Disable a key |
 | `RotateKeyOnDemand` | Rotate key material on demand (symmetric keys only) |
+| `ListKeyRotations` | List completed rotations or all key materials, with pagination |
 | `GetParametersForImport` | Get the wrapping key and import token for an `EXTERNAL` key |
 | `ImportKeyMaterial` | Import key material into an `EXTERNAL` key |
 | `DeleteImportedKeyMaterial` | Delete imported key material, returning the key to `PendingImport` |
@@ -89,6 +92,26 @@ blob (header, IV, ciphertext or tag), all fail GCM tag verification the same way
 `RotateKeyOnDemand` mints a new backing key and switches future encryptions to it, but keeps prior
 backing keys in the key's state, so ciphertext encrypted before a rotation keeps decrypting after
 it, matching real AWS KMS, which also retains prior backing keys.
+
+### Rotation history
+
+`ListKeyRotations` returns the material identifier, completion time and `ON_DEMAND` rotation type
+for each completed `RotateKeyOnDemand` call. By default it lists only rotated material.
+`IncludeKeyMaterial=ALL_KEY_MATERIAL` also includes the first material, which has no rotation date
+or type. `KeyMaterialState` identifies the `CURRENT` encryption material and the `NON_CURRENT`
+material retained for decryption. Each entry returns the bare key ID in `KeyId`, including when
+the request uses a key ARN. The listing accepts a key ID or key ARN, with `Limit` from 1 to
+1000 (default 100) and `Marker`/`NextMarker` pagination.
+
+History is stored with the key and follows multi-Region material replication. Disabling a key
+or scheduling its deletion does not remove the history. For imported symmetric material, the
+all-material listing includes `ImportState`, and the configured expiration while the material
+is imported. The existing limitation on rotating imported material still applies.
+
+Rotation dates are recorded for rotations performed by versions supporting this operation.
+Older persisted backing material remains usable and appears in the all-material listing, but
+Floci cannot reconstruct its historical rotation dates. Enabling automatic rotation stores the
+setting; it does not schedule rotations or create synthetic rotation-history entries.
 
 ### Legacy blob formats (read-only)
 
@@ -133,9 +156,9 @@ wrapping key spec: `GetParametersForImport` rejects that combination with
 The hybrid `RSA_AES_KEY_WRAP_*` algorithms require a 256-bit AES key. `RSAES_PKCS1_V1_5` is
 rejected, matching AWS, which stopped supporting it on October 10, 2023.
 
-An import token is scoped to one key and spent by the import that uses it, and a second
-`GetParametersForImport` call invalidates the token the previous one returned. Tokens expire 24
-hours after they are issued.
+An import token is scoped to one key. It stays valid until it expires and can be used again; a
+reimport must carry the key's original material. Unlike AWS, a later `GetParametersForImport` call
+still replaces the earlier token. Tokens expire 24 hours after they are issued.
 
 `ExpirationModel=KEY_MATERIAL_EXPIRES` (the default) requires `ValidTo`, which must be in the
 future and no more than 365 days out. Once `ValidTo` passes, the material is dropped and the key
@@ -170,12 +193,80 @@ own the material and cannot rotate it.
   `CreateKey` with `UnsupportedOperationException`.
 - Holding several imported key materials on one symmetric key, which real KMS uses for on-demand
   rotation of imported material, is not emulated. `ImportType=NEW_KEY_MATERIAL` on a key that
-  already has key material is rejected with `UnsupportedOperationException`, and
-  `ListKeyRotations` is not implemented.
+  already has key material is rejected with `UnsupportedOperationException`.
+
+## AWS Managed Keys
+
+Every AWS account has a per-region AWS managed key for each service that encrypts data on the
+account's behalf, published under the reserved `alias/aws/<service>` alias: `alias/aws/s3`,
+`alias/aws/ebs`, `alias/aws/rds` and so on. Nothing creates them, so no template declares them,
+but a module that leaves a service's encryption at its default resolves one through a data
+source. Floci ships the same catalog.
+
+The catalog holds only **AWS managed** keys, which live in your account and do have that alias.
+It deliberately excludes services that encrypt with an **AWS owned** key, which lives in an
+AWS-owned account and has no alias in yours: EKS API-data envelope encryption is the clearest
+case. Resolving an alias AWS does not publish would be worse than not having it, since the call
+would succeed here and fail against a real account.
+
+```bash
+aws kms list-aliases --query 'Aliases[?starts_with(AliasName, `alias/aws/`)].AliasName' \
+  --endpoint-url $AWS_ENDPOINT_URL
+
+aws kms describe-key --key-id alias/aws/s3 \
+  --query KeyMetadata.KeyManager --endpoint-url $AWS_ENDPOINT_URL   # -> "AWS"
+```
+
+A region's AWS managed keys are minted the first time anything reads that region's key or alias
+namespace: `ListKeys`, `ListAliases`, or a lookup naming one of the reserved aliases. An entry is
+skipped only when its alias is present *and* targets an AWS managed key, so a lost or
+quarantined `kms-keys.json` rebuilds from the catalog rather than leaving every alias dangling,
+and a reserved alias persisted on a customer key is re-pointed. A lost `kms-aliases.json`
+re-aliases the surviving AWS managed keys instead of minting a second set.
+They behave as AWS's keys, not the account's:
+
+- `DescribeKey` reports `KeyManager: AWS`, and `GetKeyRotationStatus` reports `true`, since AWS
+  rotates them and the customer cannot turn that off.
+- They encrypt and decrypt like any other symmetric key.
+- Every administrative operation is refused with `AccessDeniedException`: `ScheduleKeyDeletion`,
+  `CancelKeyDeletion`, `PutKeyPolicy`, `UpdateKeyDescription`, `EnableKey`, `DisableKey`,
+  `EnableKeyRotation`, `DisableKeyRotation`, `RotateKeyOnDemand`, `TagResource`,
+  `UntagResource` and `CreateGrant` (AWS's key policy allows grants only via the owning service).
+- The `alias/aws/` namespace is reserved. `CreateAlias` under it is rejected with
+  `InvalidAliasNameException`, and `UpdateAlias` or `DeleteAlias` against one of these aliases is
+  rejected with `AccessDeniedException`.
+- They cannot be given a second alias. `CreateAlias` or `UpdateAlias` naming an AWS managed key as
+  the target is rejected with `AccessDeniedException`.
+
+Two deliberate simplifications: the key policy is the standard account-root policy rather than
+the service-principal policy with a `kms:ViaService` condition that AWS attaches, and AWS
+distinguishes some of the refusals above as unsupported operations rather than access denials.
+The catalog itself is `src/main/resources/kms/aws-managed-keys.yaml`; adding a service is a line
+there.
 
 ## Grant Support Scope
 
 Grant lifecycle operations (`CreateGrant`, `ListGrants`, `ListRetirableGrants`, `RevokeGrant`, `RetireGrant`) are supported. However, grant lifecycle support **does not** imply grant-based authorization enforcement on cryptographic operations (`Encrypt`, `Decrypt`, `Sign`, `Verify`, `GenerateDataKey`, etc.). Grants are stored and queryable but are not evaluated during crypto operations.
+
+## DryRun
+
+`CreateGrant`, `RetireGrant`, `RevokeGrant`, `Encrypt`, `Decrypt`, `ReEncrypt`, the four `GenerateDataKey` actions, `Sign`, `Verify`, `GenerateMac` and `VerifyMac` take `DryRun`. A dry run is checked as the call is, so a request the call would refuse keeps its error. One the call would accept is answered with `DryRunOperationException` (HTTP 400) and changes nothing: no grant is created or removed, and no result is returned. `DryRun` is read as AWS reads it: a boolean, or a string naming one in any case (`true`, `yes`, `y`, `t`, `1`, `false`, `no`, `n`, `f`, `0`), with any other value refused with `SerializationException`. `DryRunModifiers` is not read, so a `Decrypt` or `ReEncrypt` dry run always checks its ciphertext.
+
+## IAM Enforcement
+
+With `FLOCI_SERVICES_IAM_ENFORCEMENT_ENABLED=true`, a KMS request is checked as AWS checks it, read from the generated tables like other services' requests. An operation that names a key is evaluated against that key's ARN. A `KeyId` given as a key id, an alias name, an alias ARN or a key ARN resolves to the key it names, whatever the key's state, so a policy scoped to one key ARN allows that key and no other, and a `Deny` scoped to one fires for that key. A key KMS holds none of is checked on its id in the request's partition. A `Decrypt` that names no `KeyId` is evaluated against the key that encrypted its `CiphertextBlob`, as the [API reference](https://docs.aws.amazon.com/kms/latest/APIReference/API_Decrypt.html) says KMS reads it from the ciphertext's metadata. A request whose ciphertext names no key KMS holds is checked on `*`.
+
+Where an operation acts on several resources, the developer guide's [permissions table](https://docs.aws.amazon.com/kms/latest/developerguide/kms-api-permissions-reference.html) says which:
+
+- `ReEncrypt` is checked as `kms:ReEncryptFrom` on the key it decrypts with, its `SourceKeyId` or else the key that encrypted its `CiphertextBlob`, and as `kms:ReEncryptTo` on its `DestinationKeyId`. There is no `kms:ReEncrypt` permission; `kms:ReEncrypt*` grants both.
+- `CreateAlias` is checked on the alias and the key it associates, `UpdateAlias` on the alias, the key it will point at and the key it points at now, and `DeleteAlias` on the alias and the key it points at. An alias name, `alias/ExampleAlias`, is the alias ARN's resource: `arn:aws:kms:<region>:<account>:alias/ExampleAlias`.
+- `ReplicateKey` is checked as `kms:ReplicateKey` on the primary key and as `kms:CreateKey`.
+
+`RevokeGrant`, `RetireGrant` and `ListGrants` are evaluated against the key their `KeyId` names and the key the grant their `GrantId` names is on. A `RetireGrant` that names its grant by `GrantToken` alone names no key and is checked on `*`. `CreateKey`, `GenerateRandom`, `ListKeys`, `ListAliases`, `ListRetirableGrants` and the custom key store operations name no key resource and are evaluated against `*`, as on AWS. The `aws:ResourceTag/<key>` condition key holds the tags of the key a request is checked on.
+
+A key's policy is evaluated as its resource policy. An explicit `Deny` in it refuses the request, and an `Allow` naming the caller grants it. A key in another account needs both its key policy and the caller's own policies to allow the request. An `Allow` naming only the account, as the default key policy's does, leaves the decision to the account's IAM policies. Floci deviates from AWS here: a same-account identity policy grants access even when the key policy does not name the account, while AWS requires the key policy to allow it.
+
+The same check applies when another service asks KMS, as the caller, to use a key its resource is encrypted with. Restoring a Redshift or Redshift Serverless snapshot encrypted with a customer managed key needs `kms:Decrypt` on that key, read from the key policy in the snapshot owner's account and from the caller's own policies. The request carries `aws:ViaAWSService` as `true` and `kms:ViaService` naming the service's endpoint in the request's Region (`redshift-serverless.us-east-1.amazonaws.com`), as AWS's forward access sessions do. A key KMS would not use, disabled or pending deletion, refuses the restore whatever the policies say, as KMS refuses the request the service makes with it; Floci answers it as an access denial naming `kms:Decrypt`. A key AWS manages (`alias/aws/redshift`, which a snapshot copy grant made without a key records) needs no permission: AWS writes its key policy to let every principal of the account use it through the service. KMS itself still serves only the caller's own keys: a direct request naming another account's key is refused.
 
 ## Configuration
 

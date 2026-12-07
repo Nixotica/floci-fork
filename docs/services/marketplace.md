@@ -79,6 +79,8 @@ Catalog change sets use AWS states (`PREPARING`, `APPLYING`, `SUCCEEDED`, and `C
 
 Agreement request acceptance persists the resulting agreement and exposes it through subsequent read and search operations. State is isolated by AWS account through `StorageFactory`.
 
+The API is served in the regions AWS publishes an endpoint for: `us-east-1`, `us-iso-east-1`, `us-isob-east-1`, `us-isof-south-1` and `eusc-de-east-1`. Requests signed for any other region are rejected with a `ValidationException`.
+
 ### Known deviations
 
 - Accepted agreements use a local 365-day duration instead of deriving the end time from requested terms.
@@ -87,6 +89,8 @@ Agreement request acceptance persists the resulting agreement and exposes it thr
 ## Marketplace Entitlement
 
 AWS exposes this service as read-only: `GetEntitlements` is the only public operation. Floci therefore does not add a non-AWS mutation endpoint. Entitlement records are loaded from the shared `StorageFactory` backend (`marketplace-entitlements.json` in persistent mode), so tests and local environments can pre-seed AWS-shaped entitlement state while preserving account isolation.
+
+`GetEntitlements` is served in the regions AWS publishes an endpoint for: `us-east-1`, `cn-northwest-1` and `eusc-de-east-1`. Requests signed for any other region are rejected with an `InvalidParameterException`.
 
 
 ## Marketplace Deployment
@@ -109,7 +113,20 @@ Metering records and idempotency state are persisted through `StorageFactory`, i
 
 Marketplace Discovery reads the shared Marketplace Catalog entity backend and exposes listing, offer, purchase-option, facet, filtering, sorting, and pagination behavior across the supported Discovery regions.
 
+## IAM
 
+With IAM enforcement on (`FLOCI_SERVICES_IAM_ENFORCEMENT_ENABLED`), each Catalog, Deployment, Discovery and Reporting
+request is checked as the action AWS checks for its operation, on the resources it names, from the generated tables: a
+change set by its catalog and id, an entity by its catalog and id (under the ARN the catalog minted it with, its entity
+type included), a deployment configuration by its catalog, product and delivery option, a deployment parameter under the product its path gives, a listing, an offer, an offer set or a
+product by its id, and a dashboard or a resource policy's entity by the ARN the request gives. An `aws:ResourceTag`
+condition reads the tags Floci holds on a catalog entity, a change set or a deployment parameter.
+
+Not checked yet: the entities a `BatchDescribeEntities` lists are not named, so it is checked on `*`, and nor are the
+entities a `StartChangeSet`'s changes act on, so it is checked on any entity of its catalog; a `StartChangeSet` is not
+checked with `catalog:ChangeType`; the role a `StartChangeSet` AMI change's details name (`AmiSource.AccessRoleArn`) is
+not checked for `iam:PassRole`; and the tags a `StartChangeSet` carries are not checked for
+`aws-marketplace:TagResource`.
 
 ## Configuration
 

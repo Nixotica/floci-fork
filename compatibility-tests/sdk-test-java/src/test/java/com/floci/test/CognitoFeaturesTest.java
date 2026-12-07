@@ -17,6 +17,7 @@ import java.security.Signature;
 import java.security.interfaces.RSAPublicKey;
 import java.security.spec.RSAPublicKeySpec;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
@@ -437,6 +438,39 @@ class CognitoFeaturesTest {
     }
 
     @Test
+    @Order(57)
+    void listUsersPagesWithLimitAndPaginationToken() {
+        String pagedPoolId = cognito.createUserPool(b -> b.poolName("compat-paged-pool")).userPool().id();
+        try {
+            for (int i = 0; i < 61; i++) {
+                String username = "paged-" + i;
+                cognito.adminCreateUser(b -> b
+                        .userPoolId(pagedPoolId)
+                        .username(username)
+                        .messageAction(MessageActionType.SUPPRESS));
+            }
+
+            for (Integer limit : Arrays.asList(null, 0)) {
+                ListUsersResponse first = cognito.listUsers(b -> b.userPoolId(pagedPoolId).limit(limit));
+                assertThat(first.users()).hasSize(60);
+                ListUsersResponse last = cognito.listUsers(b -> b
+                        .userPoolId(pagedPoolId)
+                        .limit(limit)
+                        .paginationToken(first.paginationToken()));
+                assertThat(last.users()).hasSize(1);
+                assertThat(last.paginationToken()).isNull();
+            }
+
+            assertThat(cognito.listUsersPaginator(b -> b.userPoolId(pagedPoolId).limit(25)).users())
+                    .extracting(UserType::username)
+                    .hasSize(61)
+                    .doesNotHaveDuplicates();
+        } finally {
+            cognito.deleteUserPool(b -> b.userPoolId(pagedPoolId));
+        }
+    }
+
+    @Test
     @Order(55)
     void describeUserPoolReturnsAllTwentyStandardAttributes() {
         DescribeUserPoolResponse resp = cognito.describeUserPool(b -> b.userPoolId(poolId));
@@ -454,12 +488,27 @@ class CognitoFeaturesTest {
         assertThat(sub.mutable()).isFalse();
     }
 
+    @Test
+    @Order(56)
+    void describeUserPoolReturnsItsPrefixDomain() {
+        String domain = "compat-" + UUID.randomUUID().toString().replace("-", "").substring(0, 20);
+        cognito.createUserPoolDomain(b -> b.domain(domain).userPoolId(poolId));
+
+        try {
+            UserPoolType userPool = cognito.describeUserPool(b -> b.userPoolId(poolId)).userPool();
+            assertThat(userPool.domain()).isEqualTo(domain);
+            assertThat(userPool.customDomain()).isNull();
+        } finally {
+            cognito.deleteUserPoolDomain(b -> b.domain(domain).userPoolId(poolId));
+        }
+    }
+
     // ── AdminRespondToAuthChallenge ─────────────────────────────────────────
 
     @Test
     @Order(60)
     void adminRespondToAuthChallengeNewPasswordRequired() {
-        String tempUser = "admin-challenge-user-" + java.util.UUID.randomUUID();
+        String tempUser = "admin-challenge-user-" + UUID.randomUUID();
         String tempPassword = "TempPass1!";
         String newPassword = "Permanent99!";
 
